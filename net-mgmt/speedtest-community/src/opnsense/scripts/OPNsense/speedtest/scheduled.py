@@ -271,6 +271,10 @@ def blocked_of(state, now=None):
 
 def run():
     state = load_state()
+    # blocks as region / provider => until, before a new night replaces state['night']
+    # (blocks of an older version end with the night they were made in)
+    held = blocked_of(state)
+    state.update({'blocked': held['regions'], 'blocked_providers': held['providers']})
     night = datetime.now().strftime('%Y-%m-%d')
     first = state.get('night') != night
     messages = []
