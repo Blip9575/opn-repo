@@ -44,7 +44,10 @@
  enough results gets a trial, as an extra test, so the ranking can learn. Every test is
  saved in the results (csv) and logged to syslog; the shaper takes the best result of
  each hour. A run holds LOCKFILE, so a scheduled run and a speedtest started on the page
- never run at the same time (opn_speedtest.py takes the same lock).
+ never run at the same time (opn_speedtest.py takes the same lock). Ookla's "Limit reached"
+ (too many requests) is per client IP, so another region does not help: it pauses all
+ scheduled tests for LIMIT_PAUSE, doubled on each hit in a row up to LIMIT_PAUSE_MAX, and the
+ failing region is not blocked; the next result clears it.
 """
 import csv
 import fcntl
@@ -71,6 +74,11 @@ RETRIES = [15, 30, 60]  # seconds before each retry of a failing region, then it
 STOP_AFTER = 3      # regions failing in a row, before any answered, that stop an interval
 BLOCK_HOURS = 24    # how long a failing region (or provider) stays blocked
 LOCK_WAIT = 300     # seconds a run waits for another run (or a speedtest from the page) to end
+LIMIT_PAUSE = 900       # seconds all scheduled tests pause after Ookla's "Limit reached"
+LIMIT_PAUSE_MAX = 14400  # the pause doubles on each hit in a row, up to this
+# Ookla CLI: "[error] Limit reached:" then "Too many requests received. You may run the
+# Speedtest CLI on a single computer for personal, non-commercial use only. ..." on stderr
+LIMIT_TEXTS = ('limit reached', 'too many requests')
 
 
 def speedtest(*args):
@@ -115,6 +123,28 @@ def block(name, blocked, now=None):
         blocked['providers'][provider(name)] = until
         return '%s (all regions)' % provider(name)
     return name
+
+
+def is_limit(result):
+    """ the speedtest failed on Ookla's per-IP request limit """
+    error = result.get('error', '') if isinstance(result, dict) else ''
+    return any(t in str(error).lower() for t in LIMIT_TEXTS)
+
+
+def limit_hit(state, now=None):
+    """ pause all scheduled tests; returns the pause in seconds """
+    now = now or time.time()
+    limit = state.get('limit') or {}
+    hits = int(limit.get('hits', 0)) + 1
+    pause = min(LIMIT_PAUSE * 2 ** min(hits - 1, 16), LIMIT_PAUSE_MAX)
+    state['limit'] = {'hits': hits, 'until': int(now + pause)}
+    return pause
+
+
+def limit_left(state, now=None):
+    """ seconds left of a "Limit reached" pause, 0 when there is none """
+    until = (state.get('limit') or {}).get('until', 0)
+    return max(0, int(until - (now or time.time()))) if isinstance(until, (int, float)) else 0
 
 
 def lock(wait):
@@ -223,6 +253,10 @@ def test(pool, names, used, blocked, label, answered):
                 return result, messages
             messages.append('%s %s failed (attempt %d): %s' % (label, what, attempt + 1, result.get('error', result)))
             log(messages[-1])
+            if is_limit(result):
+                # per client IP: no retry, no block, no other region
+                blocked['limit'] = True
+                return None, messages
         if name is not None:
             blocked['new'].append(block(name, blocked))
         failed += 1
@@ -260,7 +294,7 @@ def blocked_of(state, now=None):
         legacy = datetime.strptime(state.get('night', ''), '%Y-%m-%d').timestamp() + 86400
     except ValueError:
         legacy = 0
-    out = {'new': []}
+    out = {'new': [], 'limit': False}
     for key, kind in (('blocked', 'regions'), ('blocked_providers', 'providers')):
         held = state.get(key) or {}
         if isinstance(held, list):
@@ -278,6 +312,14 @@ def run():
     night = datetime.now().strftime('%Y-%m-%d')
     first = state.get('night') != night
     messages = []
+    left = limit_left(state)
+    if left:
+        # Ookla's limit is per client IP: no test (and no server list) until the pause ends
+        error = 'paused: Ookla limit reached, scheduled speedtests resume at %s' % hhmm(time.time() + left)
+        log(error)
+        save_state(state)
+        print(json.dumps({'tests': 0, 'results': 0, 'scheduled': [error], 'error': error}))
+        return
     if first:
         # a new night: fetch the nearest servers and keep the previous list to compare
         found = speedtest('list')
@@ -289,6 +331,15 @@ def run():
             messages.append('server list failed, using the last one: ' +
                             (found.get('error', '') if isinstance(found, dict) else ''))
         log(messages[-1])
+        if is_limit(found):
+            pause = limit_hit(state)
+            messages.append('Ookla limit reached: scheduled speedtests paused for %d minutes' % (pause // 60))
+            log(messages[-1])
+            # the night's list is fetched again by the first run after the pause
+            state.pop('night', None)
+            save_state(state)
+            print(json.dumps({'tests': 0, 'results': 0, 'scheduled': messages, 'error': messages[-1]}))
+            return
         state.update({'night': night, 'tests': 0, 'trial': None})
     state['tests'] = state.get('tests', 0) + 1
     listed = [s['id'] for s in state.get('list', [])]
@@ -321,6 +372,15 @@ def run():
                 break
         else:
             results.append(result)
+        if blocked['limit']:
+            break
+    if blocked['limit']:
+        pause = limit_hit(state)
+        messages.append('Ookla limit reached: scheduled speedtests paused for %d minutes' % (pause // 60))
+        log(messages[-1])
+        error = messages[-1]
+    elif results:
+        state.pop('limit', None)
     if results:
         for what in blocked['new']:
             messages.append('%s blocked for %d hours' % (what, BLOCK_HOURS))
@@ -331,7 +391,7 @@ def run():
         log(messages[-1])
     save_state(state)
 
-    if not first and not state.get('trial') and listed and results:
+    if not first and not state.get('trial') and listed and results and not blocked['limit']:
         # unranked servers of the list whose region was not tested in this interval and is not
         # blocked; the fewest trials first, then new on the list, then nearest
         trials = state.get('trials', {})
@@ -347,7 +407,12 @@ def run():
             result, lines = test([trial], names, used, blocked, 'trial', True)
             tests += 1
             messages += lines
-            if result is None:
+            if result is None and blocked['limit']:
+                pause = limit_hit(state)
+                messages.append('Ookla limit reached: scheduled speedtests paused for %d minutes' % (pause // 60))
+                log(messages[-1])
+                save_state(state)
+            elif result is None:
                 messages.append('%s blocked for %d hours' % (blocked['new'][-1], BLOCK_HOURS))
                 log(messages[-1])
                 state.update({'blocked': blocked['regions'], 'blocked_providers': blocked['providers']})
