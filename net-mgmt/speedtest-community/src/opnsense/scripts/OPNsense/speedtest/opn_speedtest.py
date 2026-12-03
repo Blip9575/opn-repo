@@ -36,6 +36,7 @@ from datetime import datetime
 import subprocess
 import statistics
 import os.path
+import fcntl
 from os import path
 
 # A wrapper around speedtest.py CLI: get arrguments (if any), run the test,
@@ -54,6 +55,9 @@ def is_int (n):
 #speedtest = "/usr/local/opnsense/scripts/OPNsense/speedtest/speedtest"
 speedtest = "speedtest"
 csvfile = "/usr/local/opnsense/scripts/OPNsense/speedtest/speedtest.csv"
+# held by a running test and by a scheduled run (scheduled.py, which sets
+# SPEEDTEST_LOCK_HELD for the tests it starts), so two never run at once
+lockfile = "/var/run/speedtest.lock"
 
 arg=''
 if len(sys.argv)>1:
@@ -196,13 +200,19 @@ try:
                 out = {'id':str(tt['id']), 'name':tt['name'], 'location':tt['location'], 'country':tt['country']}
                 array.append(out)
         else:
-            # when http, we reassemble the json from the text output; speedtest-cli can't return json list of servers
+            # when http, we reassemble the json from the text output; speedtest-cli can't return json list of servers.
+            # A line is "  1234) sponsor (name, country) [12.34 km]"; name is the location, as in the
+            # result ("sponsor, name"), so the scheduled tests find a listed server in the results
             cmd = [speedtest, '--list']
             serverlist = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout.decode('utf-8').splitlines()
-            for line in serverlist[1:11]:
-                rec = re.split(r"\) | \(|, ", line)
-                out = {'id':rec[0].strip(), "name":rec[1].strip(), "location":rec[2].strip()+", "+rec[3], "country":rec[4].strip()}
+            for line in serverlist:
+                rec = re.match(r"^\s*(\d+)\)\s+(.*)\s+\((.*),\s*([^,()]*)\)\s+\[[\d.]+\s*km\]\s*$", line)
+                if rec is None:
+                    continue
+                out = {'id':rec.group(1), "name":rec.group(2).strip(), "location":rec.group(3).strip(), "country":rec.group(4).strip()}
                 array.append(out)
+                if len(array) == 10:
+                    break
         print(json.dumps(array))
         quit()
     # running code with no arguments or with '0' lets speedtest to decide what server to poll
@@ -222,6 +232,15 @@ try:
         out={'error': str(arg)+" is invalid server id"}
         print(json.dumps(out))
         quit()
+    # one test at a time: a test from the page while a scheduled run (or another
+    # test) is running is refused instead of measuring a loaded line
+    if os.environ.get('SPEEDTEST_LOCK_HELD') != '1':
+        held = open(lockfile, 'a')
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print(json.dumps({'error': 'Another speedtest (or a scheduled run) is running, try again later'}))
+            quit()
     # keep stderr out of stdout, otherwise a warning or progress line from
     # speedtest ends up in the json we are about to parse; the binary can still
     # print {"type":"log",...} lines or a bare {"error":...} on stdout

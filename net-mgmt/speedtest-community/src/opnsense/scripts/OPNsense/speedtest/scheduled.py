@@ -35,17 +35,19 @@
  interval of a night fetches the nearest servers ("Get server list"). Each interval
  runs "multiple" tests, each on another region (a provider's server in one location):
  the best ranked regions on that list. A region that keeps failing (RETRIES) is blocked
- until the next day, a second failing region of the same provider blocks all of its
- regions; the test moves on to the next region in the order of the list (speedtest's
- own recommendation), so an hour keeps as many regions as tests and a slow server
- can't fill it. Blocks only hold when another region answered in the interval: when
- the first STOP_AFTER regions all fail, the line or the client is at fault, the
+ for BLOCK_HOURS from when it failed, a second failing region of the same provider
+ blocks all of its regions; the test moves on to the next region in the order of the
+ list (speedtest's own recommendation), so an hour keeps as many regions as tests and a
+ slow server can't fill it. Blocks only hold when another region answered in the
+ interval: when the first STOP_AFTER regions all fail, the line or the client is at fault, the
  interval stops. Once a night (not on the first interval) a server of the list without
  enough results gets a trial, as an extra test, so the ranking can learn. Every test is
  saved in the results (csv) and logged to syslog; the shaper takes the best result of
- each hour.
+ each hour. A run holds LOCKFILE, so a scheduled run and a speedtest started on the page
+ never run at the same time (opn_speedtest.py takes the same lock).
 """
 import csv
+import fcntl
 import json
 import os
 import statistics
@@ -60,18 +62,23 @@ SCRIPT = '/usr/local/opnsense/scripts/OPNsense/speedtest/opn_speedtest.py'
 CSVFILE = '/usr/local/opnsense/scripts/OPNsense/speedtest/speedtest.csv'
 STATEFILE = '/usr/local/opnsense/scripts/OPNsense/speedtest/scheduled.json'
 CONFIG = '/conf/config.xml'
+LOCKFILE = '/var/run/speedtest.lock'
 
 RANK_DAYS = 30      # results used for the ranking
 RANK_RESULTS = 2    # results a server needs to be ranked
 PAUSE = 10          # seconds between the tests of an interval
 RETRIES = [15, 30, 60]  # seconds before each retry of a failing region, then it is blocked
 STOP_AFTER = 3      # regions failing in a row, before any answered, that stop an interval
+BLOCK_HOURS = 24    # how long a failing region (or provider) stays blocked
+LOCK_WAIT = 300     # seconds a run waits for another run (or a speedtest from the page) to end
 
 
 def speedtest(*args):
     """ run opn_speedtest.py (a server id, '0' for speedtest's own pick, or 'list'); it always answers in json """
+    # this run holds LOCKFILE, opn_speedtest.py must not wait for it
     proc = subprocess.run(['/usr/local/bin/python3', SCRIPT] + list(args),
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          env=dict(os.environ, SPEEDTEST_LOCK_HELD='1'))
     try:
         return json.loads(proc.stdout.decode('utf-8'))
     except ValueError:
@@ -96,14 +103,33 @@ def is_blocked(name, blocked):
     return name in blocked['regions'] or provider(name) in blocked['providers']
 
 
-def block(name, blocked):
-    """ block a region; a second region of the same provider blocks the provider; returns what was blocked """
-    if any(provider(r) == provider(name) for r in blocked['regions']):
-        blocked['providers'].append(provider(name))
-        blocked['regions'].append(name)
+def block(name, blocked, now=None):
+    """
+    block a region for BLOCK_HOURS; a second blocked region of the same provider blocks the
+    provider; returns what was blocked
+    """
+    until = int((now or time.time()) + BLOCK_HOURS * 3600)
+    second = any(provider(r) == provider(name) for r in blocked['regions'])
+    blocked['regions'][name] = until
+    if second:
+        blocked['providers'][provider(name)] = until
         return '%s (all regions)' % provider(name)
-    blocked['regions'].append(name)
     return name
+
+
+def lock(wait):
+    """ take LOCKFILE, waiting up to wait seconds; the open file holds it, None when it is taken """
+    f = open(LOCKFILE, 'a')
+    end = time.time() + wait
+    while True:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except OSError:
+            if time.time() >= end:
+                f.close()
+                return None
+            time.sleep(1)
 
 
 def log(message):
@@ -224,9 +250,23 @@ def pool_of(state, servers, best, count):
     return pool + ['0']
 
 
-def blocked_of(state):
-    """ tonight's blocks: regions and providers (all their regions) """
-    return {'regions': list(state.get('blocked', [])), 'providers': list(state.get('blocked_providers', [])), 'new': []}
+def blocked_of(state, now=None):
+    """
+    the blocks that have not run out: region / provider => until (epoch seconds). Blocks of
+    an older version (lists, held until midnight) hold until the end of the state's night.
+    """
+    now = now or time.time()
+    try:
+        legacy = datetime.strptime(state.get('night', ''), '%Y-%m-%d').timestamp() + 86400
+    except ValueError:
+        legacy = 0
+    out = {'new': []}
+    for key, kind in (('blocked', 'regions'), ('blocked_providers', 'providers')):
+        held = state.get(key) or {}
+        if isinstance(held, list):
+            held = dict.fromkeys(held, legacy)
+        out[kind] = {k: int(v) for k, v in held.items() if isinstance(v, (int, float)) and v > now}
+    return out
 
 
 def run():
@@ -245,7 +285,7 @@ def run():
             messages.append('server list failed, using the last one: ' +
                             (found.get('error', '') if isinstance(found, dict) else ''))
         log(messages[-1])
-        state.update({'night': night, 'tests': 0, 'trial': None, 'blocked': [], 'blocked_providers': []})
+        state.update({'night': night, 'tests': 0, 'trial': None})
     state['tests'] = state.get('tests', 0) + 1
     listed = [s['id'] for s in state.get('list', [])]
     previous = [s['id'] for s in state.get('previous', [])]
@@ -279,7 +319,7 @@ def run():
             results.append(result)
     if results:
         for what in blocked['new']:
-            messages.append('%s blocked until tomorrow' % what)
+            messages.append('%s blocked for %d hours' % (what, BLOCK_HOURS))
             log(messages[-1])
         state.update({'blocked': blocked['regions'], 'blocked_providers': blocked['providers']})
     elif blocked['new']:
@@ -304,7 +344,7 @@ def run():
             tests += 1
             messages += lines
             if result is None:
-                messages.append('%s blocked until tomorrow' % blocked['new'][-1])
+                messages.append('%s blocked for %d hours' % (blocked['new'][-1], BLOCK_HOURS))
                 log(messages[-1])
                 state.update({'blocked': blocked['regions'], 'blocked_providers': blocked['providers']})
                 save_state(state)
@@ -317,6 +357,10 @@ def run():
     print(json.dumps(out))
 
 
+def hhmm(stamp):
+    return datetime.fromtimestamp(stamp).strftime('%H:%M')
+
+
 def servers_out():
     state = load_state()
     listed = [s['id'] for s in state.get('list', [])]
@@ -324,8 +368,7 @@ def servers_out():
     servers = ranking()
     best = ranked(servers)
     count = multiple()
-    tonight = state.get('night') == datetime.now().strftime('%Y-%m-%d')
-    blocked = blocked_of(state if tonight else {})
+    blocked = blocked_of(state)
     out = []
     for i in best:
         out.append({'id': i, 'name': servers[i]['name'], 'score': servers[i]['score'],
@@ -337,8 +380,8 @@ def servers_out():
         if i != '0' and name not in seen and not is_blocked(name, blocked) and len(candidates) < count:
             seen.add(name)
             candidates.append({'id': i, 'name': name, 'score': servers[i]['score'] if i in best else None})
-    shown = blocked['providers'] + [r for r in blocked['regions'] if provider(r) not in blocked['providers']]
-    shown = ['%s (all regions)' % b if b in blocked['providers'] else b for b in shown]
+    shown = ['%s (all regions, until %s)' % (p, hhmm(t)) for p, t in blocked['providers'].items()]
+    shown += ['%s (until %s)' % (r, hhmm(t)) for r, t in blocked['regions'].items() if provider(r) not in blocked['providers']]
     print(json.dumps({'servers': out, 'candidates': candidates, 'blocked': shown,
                       'night': state.get('night', ''), 'trial': state.get('trial')}))
 
@@ -349,7 +392,11 @@ if __name__ == '__main__':
         if len(sys.argv) > 1 and sys.argv[1] == 'servers':
             servers_out()
         else:
-            run()
+            held = lock(LOCK_WAIT)
+            if held is None:
+                print(json.dumps({'error': 'Scheduled speedtest skipped: another speedtest is still running'}))
+            else:
+                run()
     except Exception as e:
         # never exit non-zero, configd only logs a traceback; return the reason as json
         print(json.dumps({'error': 'Scheduled speedtest failed: ' + type(e).__name__ + ': ' + str(e)}))
